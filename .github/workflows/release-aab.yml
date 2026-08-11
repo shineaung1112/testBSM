@@ -1,6 +1,5 @@
 name: Build Play release (AAB)
 
-# Run this by hand from the Actions tab when you want a Play upload file.
 on:
   workflow_dispatch:
 
@@ -11,24 +10,37 @@ jobs:
       - name: Get the repo
         uses: actions/checkout@v4
 
-      - name: Unzip the project if it is stored as a zip
+      - name: Show what is in the repo
+        run: ls -la
+
+      - name: Unzip the project
         run: |
+          set -e
           ZIP=$(ls *.zip 2>/dev/null | head -1 || true)
-          if [ -n "$ZIP" ]; then echo "Unzipping $ZIP"; unzip -q -o "$ZIP"; fi
+          if [ -n "$ZIP" ]; then
+            echo "Unzipping $ZIP"
+            unzip -q -o "$ZIP"
+          else
+            echo "No zip found, assuming the project is already unpacked"
+          fi
+          ls -la
 
       - name: Locate the project folder
         id: proj
         run: |
           set -e
           DIR=$(find . -maxdepth 3 -name package.json -not -path "*/node_modules/*" -printf '%h\n' | head -1)
-          [ -n "$DIR" ] || { echo "::error::No package.json found"; exit 1; }
-          echo "Project: $DIR"
+          if [ -z "$DIR" ]; then echo "::error::No package.json found after unzipping"; exit 1; fi
+          if [ ! -d "$DIR/android" ]; then echo "::error::No android folder inside $DIR"; exit 1; fi
+          echo "Project directory: $DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Capacitor 8's CLI requires Node >= 22. Node 20 fails with
+          # "[fatal] The Capacitor CLI requires NodeJS >=22.0.0".
+          node-version: '22'
 
       - name: Build the web app
         working-directory: ${{ steps.proj.outputs.dir }}
@@ -49,20 +61,38 @@ jobs:
           accept-android-sdk-licenses: true
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
-      - name: Restore the signing keystore from secrets
+      - name: Restore and check the signing keystore
         working-directory: ${{ steps.proj.outputs.dir }}/android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "::error::Missing KEYSTORE_BASE64 secret. See PUBLISH-TO-GOOGLE-PLAY.md."
-            exit 1
-          fi
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.jks
-          echo "keystore restored ($(stat -c%s release.jks) bytes)"
+          set -e
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Secret KEYSTORE_BASE64 is empty or missing."; exit 1; fi
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret KEYSTORE_PASSWORD is empty or missing."; exit 1; fi
+          if [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Secret KEY_ALIAS is empty or missing."; exit 1; fi
+
+          # Strip any stray whitespace/newlines introduced when pasting.
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r \t' | base64 -d > release.jks || {
+            echo "::error::KEYSTORE_BASE64 is not valid base64. Re-copy keystore-base64.txt in full."; exit 1; }
+
+          SIZE=$(stat -c%s release.jks)
+          echo "keystore restored: $SIZE bytes"
+          if [ "$SIZE" -lt 1000 ]; then
+            echo "::error::Keystore looks truncated ($SIZE bytes). The secret was probably cut short."; exit 1; fi
+
+          if ! keytool -list -keystore release.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+            echo "::error::Cannot open the keystore. Check KEYSTORE_PASSWORD and KEY_ALIAS (alias should be: billshinmal)."; exit 1; fi
+          echo "keystore opens correctly with the supplied password and alias"
 
       - name: Build the signed App Bundle
         working-directory: ${{ steps.proj.outputs.dir }}/android
         env:
-          KEYSTORE_FILE: ${{ github.workspace }}/${{ steps.proj.outputs.dir }}/android/release.jks
+          KEYSTORE_FILE: release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
@@ -70,10 +100,14 @@ jobs:
           chmod +x ./gradlew
           ./gradlew bundleRelease --no-daemon --stacktrace
 
-      - name: Remove the keystore from the runner
+      - name: Delete the keystore from the runner
         if: always()
         working-directory: ${{ steps.proj.outputs.dir }}/android
         run: rm -f release.jks
+
+      - name: List what was produced
+        if: always()
+        run: find . -name "*.aab" -o -name "*.apk" | grep -v node_modules || true
 
       - name: Upload the AAB
         uses: actions/upload-artifact@v4
